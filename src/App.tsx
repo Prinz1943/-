@@ -61,10 +61,13 @@ import {
   deleteScheduleFromFirestore,
   saveExecutiveToFirestore,
   deleteExecutiveFromFirestore,
+  deleteExecutivesBatchFromFirestore,
   saveSettingsToFirestore,
   batchSaveExecutivesToFirestore,
   batchSaveSchedulesToFirestore,
   batchRestoreDataToFirestore,
+  CLEANUP_MANOON_KEY,
+  isManoonOmchon,
 } from './firebase';
 import { collection, onSnapshot, doc } from 'firebase/firestore';
 
@@ -88,12 +91,9 @@ export default function App() {
       const saved = localStorage.getItem(STORAGE_KEY_EXECS);
       if (saved) {
         const parsed: Executive[] = JSON.parse(saved);
-        const existingIds = new Set(parsed.map((e) => e.id));
-        const missing = INITIAL_EXECUTIVES.filter((e) => !existingIds.has(e.id));
-        if (missing.length > 0) {
-          return [...parsed, ...missing].sort((a, b) => a.order - b.order);
-        }
-        return parsed;
+        const needsCleanup = localStorage.getItem(CLEANUP_MANOON_KEY) !== 'done';
+        const filtered = needsCleanup ? parsed.filter((e) => !isManoonOmchon(e)) : parsed;
+        return filtered.sort((a, b) => a.order - b.order);
       }
       return INITIAL_EXECUTIVES;
     } catch {
@@ -105,7 +105,11 @@ export default function App() {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_SCHEDS);
       if (saved) {
-        const parsed: ScheduleItem[] = JSON.parse(saved);
+        const rawParsed: ScheduleItem[] = JSON.parse(saved);
+        const needsCleanup = localStorage.getItem(CLEANUP_MANOON_KEY) !== 'done';
+        const parsed = needsCleanup
+          ? rawParsed.filter((s) => s.executiveId !== 'exec-6')
+          : rawParsed;
         const today = getTodayString();
         const hasToday = parsed.some((s) => s.date === today);
         // If saved schedules only contain past dates (like 2026-10-16) and none for today,
@@ -312,10 +316,24 @@ export default function App() {
       ...settings,
       lastSavedTimestamp: nowIso,
     };
+    const nextIds = new Set(newExecs.map((e) => e.id));
+    const removedExecIds = executives.filter((e) => !nextIds.has(e.id)).map((e) => e.id);
+    const removedExecIdSet = new Set(removedExecIds);
+    const removedScheduleIds =
+      removedExecIds.length > 0
+        ? schedules.filter((s) => removedExecIdSet.has(s.executiveId)).map((s) => s.id)
+        : [];
+
     setSettings(updatedSettings);
     setExecutives(newExecs);
+    if (removedScheduleIds.length > 0) {
+      setSchedules((prev) => prev.filter((s) => !removedExecIdSet.has(s.executiveId)));
+    }
     await Promise.all([
       batchSaveExecutivesToFirestore(newExecs),
+      removedExecIds.length > 0
+        ? deleteExecutivesBatchFromFirestore(removedExecIds, removedScheduleIds)
+        : Promise.resolve(),
       saveSettingsToFirestore(updatedSettings),
     ]);
   };
@@ -353,10 +371,16 @@ export default function App() {
           ...settings,
           lastSavedTimestamp: nowIso,
         };
+        const relatedScheduleIds = schedules
+          .filter((s) => s.executiveId === id)
+          .map((s) => s.id);
         setSettings(updatedSettings);
         setExecutives((prev) => prev.filter((e) => e.id !== id));
+        if (relatedScheduleIds.length > 0) {
+          setSchedules((prev) => prev.filter((s) => s.executiveId !== id));
+        }
         await Promise.all([
-          deleteExecutiveFromFirestore(id),
+          deleteExecutiveFromFirestore(id, relatedScheduleIds),
           saveSettingsToFirestore(updatedSettings),
         ]);
       },

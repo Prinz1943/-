@@ -81,12 +81,32 @@ testConnection();
 
 // --- Firestore Data Operations ---
 
+export const CLEANUP_MANOON_KEY = 'lopburi_cleanup_manoon_v1';
+
+export function isManoonOmchon(exec: { id?: string; name?: string }): boolean {
+  if (exec.id === 'exec-6') return true;
+  if (!exec.name) return false;
+  return exec.name.replace(/\s+/g, '').includes('มนูญโอมชล');
+}
+
 /**
- * Seed initial data if collections are empty in Firestore
+ * Seed initial data if collections are empty in Firestore.
+ * Also performs a one-time cleanup of the removed executive (นายมนูญ โอมชล) and his schedules,
+ * without re-adding deleted executives on subsequent reloads.
  */
 export async function seedInitialDataIfEmpty(): Promise<void> {
   try {
-    const execSnap = await getDocs(collection(db, 'executives'));
+    const [execSnap, schedSnap, settingsSnap] = await Promise.all([
+      getDocs(collection(db, 'executives')),
+      getDocs(collection(db, 'schedules')),
+      getDocs(collection(db, 'settings')),
+    ]);
+
+    const removedExecIds = new Set<string>(['exec-6']);
+    const needsManoonCleanup =
+      typeof localStorage !== 'undefined' &&
+      localStorage.getItem(CLEANUP_MANOON_KEY) !== 'done';
+
     if (execSnap.empty) {
       console.log('Seeding initial executives to Firestore...');
       const batch = writeBatch(db);
@@ -94,22 +114,32 @@ export async function seedInitialDataIfEmpty(): Promise<void> {
         batch.set(doc(db, 'executives', exec.id), exec);
       }
       await batch.commit();
-    } else {
-      // Ensure newly added initial executives are present in existing Firestore database
-      const existingIds = new Set<string>();
-      execSnap.forEach((d) => existingIds.add(d.id));
-      const missing = INITIAL_EXECUTIVES.filter((e) => !existingIds.has(e.id));
-      if (missing.length > 0) {
-        console.log(`Adding ${missing.length} missing initial executives to Firestore...`);
-        const batch = writeBatch(db);
-        for (const exec of missing) {
-          batch.set(doc(db, 'executives', exec.id), exec);
+    } else if (needsManoonCleanup) {
+      const cleanupBatch = writeBatch(db);
+      let deleteCount = 0;
+
+      execSnap.forEach((d) => {
+        const data = d.data() as Executive;
+        if (isManoonOmchon({ id: d.id, name: data?.name })) {
+          removedExecIds.add(d.id);
+          cleanupBatch.delete(doc(db, 'executives', d.id));
+          deleteCount++;
         }
-        await batch.commit();
+      });
+
+      schedSnap.forEach((d) => {
+        const data = d.data() as ScheduleItem;
+        if (data?.executiveId && removedExecIds.has(data.executiveId)) {
+          cleanupBatch.delete(doc(db, 'schedules', d.id));
+          deleteCount++;
+        }
+      });
+
+      if (deleteCount > 0) {
+        await cleanupBatch.commit();
       }
     }
 
-    const schedSnap = await getDocs(collection(db, 'schedules'));
     if (schedSnap.empty) {
       console.log('Seeding initial schedules to Firestore...');
       const batch = writeBatch(db);
@@ -119,11 +149,13 @@ export async function seedInitialDataIfEmpty(): Promise<void> {
       await batch.commit();
     }
 
-    const settingsDocRef = doc(db, 'settings', 'config');
-    const settingsSnap = await getDocs(collection(db, 'settings'));
     if (settingsSnap.empty) {
       console.log('Seeding initial settings to Firestore...');
-      await setDoc(settingsDocRef, INITIAL_SETTINGS);
+      await setDoc(doc(db, 'settings', 'config'), INITIAL_SETTINGS);
+    }
+
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(CLEANUP_MANOON_KEY, 'done');
     }
   } catch (error) {
     console.warn('Initial seeding note:', error);
@@ -170,12 +202,44 @@ export async function saveExecutiveToFirestore(exec: Executive): Promise<void> {
 }
 
 /**
- * Delete executive from Firestore
+ * Delete executive from Firestore along with any associated schedule items
  */
-export async function deleteExecutiveFromFirestore(id: string): Promise<void> {
+export async function deleteExecutiveFromFirestore(id: string, scheduleIds: string[] = []): Promise<void> {
   const path = `executives/${id}`;
   try {
-    await deleteDoc(doc(db, 'executives', id));
+    if (scheduleIds.length === 0) {
+      await deleteDoc(doc(db, 'executives', id));
+      return;
+    }
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'executives', id));
+    for (const sid of scheduleIds) {
+      batch.delete(doc(db, 'schedules', sid));
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+/**
+ * Batch delete multiple executives and optional associated schedules from Firestore
+ */
+export async function deleteExecutivesBatchFromFirestore(
+  execIds: string[],
+  scheduleIds: string[] = []
+): Promise<void> {
+  if (execIds.length === 0 && scheduleIds.length === 0) return;
+  const path = 'executives';
+  try {
+    const batch = writeBatch(db);
+    for (const id of execIds) {
+      batch.delete(doc(db, 'executives', id));
+    }
+    for (const sid of scheduleIds) {
+      batch.delete(doc(db, 'schedules', sid));
+    }
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
